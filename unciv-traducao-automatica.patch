@@ -170,7 +170,7 @@ new file mode 100644
 index 0000000..5ca522f
 --- /dev/null
 +++ b/core/src/com/unciv/models/translations/AutoTranslator.kt
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,153 @@
 +package com.unciv.models.translations
 +
 +import java.io.File
@@ -278,6 +278,8 @@ index 0000000..5ca522f
 +        }
 +
 +        /** "a [] b []" -> "a [p0] b [p1]" */
++        @yairm210.purity.annotations.Readonly
++        @Suppress("purity") // Only builds a new String
 +        fun indexPlaceholders(keyWithEmptyBrackets: String): String {
 +            val parts = keyWithEmptyBrackets.split("[]")
 +            return buildString {
