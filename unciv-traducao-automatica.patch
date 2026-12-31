@@ -1,0 +1,422 @@
+diff --git a/android/assets/jsons/translations/Brazilian_Portuguese.properties b/android/assets/jsons/translations/Brazilian_Portuguese.properties
+index 4bee7d3..58aa01b 100644
+--- a/android/assets/jsons/translations/Brazilian_Portuguese.properties
++++ b/android/assets/jsons/translations/Brazilian_Portuguese.properties
+@@ -8064,3 +8064,6 @@ To disable default promotions for a unit, uncheck 'Use default promotions' under
+ Default promotion only applies to the same units that you selected. It only applies per cities. It can't be used in puppeted cities or cities that you don't own. = A promoção padrão aplica-se apenas às mesmas unidades que você selecionou. Ela se aplica apenas por cidade. Não pode ser usada em cidades fantoches ou em cidades que não lhe pertencem.
+ If the city doesn't have enough XP it will not apply all the promotions. And default promotions doesn't affect the civ AI in anyway. = Se a cidade não tiver XP suficiente, ela não aplicará todas as promoções. Além disso, as promoções padrão não afetam a IA da civilização de forma alguma.
+ 
++Auto-translate missing texts (sends them to Google) = Traduzir automaticamente textos sem tradução (envia ao Google)
++Download translations for offline play = Baixar traduções para jogar offline
++[amount] texts queued, keep the game open and online = [amount] textos na fila, mantenha o jogo aberto e conectado
+diff --git a/android/assets/jsons/translations/English.properties b/android/assets/jsons/translations/English.properties
+index f27db86..037b98f 100644
+--- a/android/assets/jsons/translations/English.properties
++++ b/android/assets/jsons/translations/English.properties
+@@ -12654,3 +12654,6 @@ Default promotion only applies to the same units that you selected. It only appl
+  # Requires translation!
+ If the city doesn't have enough XP it will not apply all the promotions. And default promotions doesn't affect the civ AI in anyway. = 
+ 
++Auto-translate missing texts (sends them to Google) = Auto-translate missing texts (sends them to Google)
++Download translations for offline play = Download translations for offline play
++[amount] texts queued, keep the game open and online = [amount] texts queued, keep the game open and online
+diff --git a/android/assets/jsons/translations/template.properties b/android/assets/jsons/translations/template.properties
+index 8873753..308efda 100644
+--- a/android/assets/jsons/translations/template.properties
++++ b/android/assets/jsons/translations/template.properties
+@@ -2227,3 +2227,6 @@ Unit [unitName] doesn't seem to exist! =
+ 
+ 
+ ########################### AUTOMATICALLY GENERATED TRANSLATABLE STRINGS ########################### 
++Auto-translate missing texts (sends them to Google) = 
++Download translations for offline play = 
++[amount] texts queued, keep the game open and online = 
+diff --git a/core/src/com/unciv/models/metadata/GameSettings.kt b/core/src/com/unciv/models/metadata/GameSettings.kt
+index 8ef1377..4b35bd6 100644
+--- a/core/src/com/unciv/models/metadata/GameSettings.kt
++++ b/core/src/com/unciv/models/metadata/GameSettings.kt
+@@ -146,6 +146,8 @@ class GameSettings {
+ 
+     //region 4: Language
+     var language: String = Constants.english
++    /** Translate missing texts online and keep them for offline use */
++    var autoTranslate = false
+     @Transient
+     var locale: Locale? = null
+     //endregion
+diff --git a/core/src/com/unciv/models/translations/AutoTranslation.kt b/core/src/com/unciv/models/translations/AutoTranslation.kt
+new file mode 100644
+index 0000000..45841dd
+--- /dev/null
++++ b/core/src/com/unciv/models/translations/AutoTranslation.kt
+@@ -0,0 +1,115 @@
++package com.unciv.models.translations
++
++import com.badlogic.gdx.Gdx
++import com.badlogic.gdx.utils.JsonReader
++import com.unciv.Constants
++import com.unciv.UncivGame
++import com.unciv.models.metadata.LocaleCode
++import java.net.HttpURLConnection
++import java.net.URL
++import java.net.URLEncoder
++import java.util.Locale
++import yairm210.purity.annotations.Readonly
++
++/** Connects [AutoTranslator] to the game settings, files and an online translation service */
++object AutoTranslation {
++    private var translator: AutoTranslator? = null
++    private var translatorTag = ""
++
++    /**
++     *  @param key The source text, placeholders written as [p0], [p1]...
++     *  @param existing The translation from the game or mod files, if any
++     */
++    @Readonly
++    @Suppress("purity") // Only fills a cache
++    fun resolve(key: String, existing: String?): String? {
++        if (!UncivGame.Current.settings.autoTranslate) return existing
++        // With the game left in English, translate everything to the operating system's language
++        val useSystemLanguage = UncivGame.Current.settings.language == Constants.english
++        if (!useSystemLanguage && existing != null) return existing
++        return current()?.translate(key) ?: existing
++    }
++
++    /** Queues all game and mod texts that have no translation yet, returns how many */
++    fun downloadForOffline(): Int {
++        val translator = current() ?: return 0
++        val game = UncivGame.Current
++        val language = game.settings.language
++        val sources = LinkedHashSet<String>()
++        val english = Gdx.files.internal("jsons/translations/English.properties")
++        english.reader(Charsets.UTF_8.name()).useLines { lines ->
++            for (line in lines)
++                if (!line.startsWith("#") && " = " in line && !line.startsWith("Fastlane_"))
++                    sources += line.substringBefore(" = ").replace("\\n", "\n")
++        }
++        sources += TranslationFileWriter.collectModStrings()
++
++        val keys = sources.flatMap { AutoTranslator.lookupKeys(it) }.distinct()
++        val missing = if (language == Constants.english) keys else {
++            // Indexed keys back to the form the translation table uses
++            val indexed = Regex("""\[p\d+]""")
++            keys.filter {
++                game.translations.get(it.replace(indexed, "[]"), language, TranslationCache.activeMods)
++                    ?.get(language) == null
++            }
++        }
++        return translator.queueAll(missing)
++    }
++
++    val pendingCount get() = translator?.pendingCount ?: 0
++
++    @Synchronized
++    private fun current(): AutoTranslator? {
++        val tag = targetTag() ?: return null
++        if (tag != translatorTag) {
++            translator?.close()
++            translatorTag = tag
++            val file = UncivGame.Current.files.getLocalFile("AutoTranslations/$tag.properties").file()
++            translator = AutoTranslator(file) { fetch(it, tag) }
++        }
++        return translator
++    }
++
++    /** Language code for the translation service, or null if there's nothing to translate */
++    private fun targetTag(): String? {
++        val language = UncivGame.Current.settings.language
++        if (language.startsWith("Persian_")) return null // romanized, the service would answer in Arabic script
++        val locale = if (language == Constants.english) UncivGame.Current.getDefaultLocale()
++            else LocaleCode.getLocale(language)
++        return serviceTag(locale)
++    }
++
++    private fun serviceTag(locale: Locale): String? = when (val code = locale.language) {
++        "en", "" -> null
++        "zh" -> if (locale.country in setOf("TW", "HK", "MO") || locale.script == "Hant") "zh-TW" else "zh-CN"
++        "in" -> "id"
++        "iw" -> "he"
++        "fil" -> "tl"
++        "nb" -> "no"
++        else -> code
++    }
++
++    /** Uses Google Translate's public web endpoint: needs no key, but is unofficial and may stop working */
++    private fun fetch(text: String, tag: String): String? {
++        val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=$tag&dt=t&q=" +
++            URLEncoder.encode(text, "UTF-8")
++        val connection = URL(url).openConnection() as HttpURLConnection
++        try {
++            connection.connectTimeout = 10_000
++            connection.readTimeout = 10_000
++            if (connection.responseCode != 200) return null
++            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
++            // Shape: [[["translated sentence","source sentence",...], ...], ...]
++            var sentence = JsonReader().parse(body).get(0)?.child
++            val result = StringBuilder()
++            while (sentence != null) {
++                result.append(sentence.getString(0))
++                sentence = sentence.next
++            }
++            Thread.sleep(200) // be gentle, to avoid being rate limited
++            return result.toString().ifEmpty { null }
++        } finally {
++            connection.disconnect()
++        }
++    }
++}
+diff --git a/core/src/com/unciv/models/translations/AutoTranslator.kt b/core/src/com/unciv/models/translations/AutoTranslator.kt
+new file mode 100644
+index 0000000..5ca522f
+--- /dev/null
++++ b/core/src/com/unciv/models/translations/AutoTranslator.kt
+@@ -0,0 +1,151 @@
++package com.unciv.models.translations
++
++import java.io.File
++import java.util.Collections
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.LinkedBlockingDeque
++import kotlin.concurrent.thread
++
++/**
++ *  Translates texts in a background thread and keeps the results in [cacheFile], so they work offline.
++ *
++ *  Keys use indexed placeholders: "Work on [p0] has completed in [p1]".
++ *  [fetch] receives the text with those written as {0}, {1} and returns null on failure.
++ */
++class AutoTranslator(
++    private val cacheFile: File,
++    private val retryDelayMillis: Long = 30_000,
++    private val fetch: (String) -> String?
++) {
++    private val cache = ConcurrentHashMap<String, String>()
++    /** Keys waiting, being translated, or given up on until the next start */
++    private val known = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
++    private val queue = LinkedBlockingDeque<String>()
++    private val attempts = HashMap<String, Int>()
++    @Volatile private var closed = false
++    private val worker: Thread
++
++    val pendingCount get() = queue.size
++
++    init {
++        if (cacheFile.exists()) cacheFile.forEachLine(Charsets.UTF_8) { line ->
++            val parts = line.split(" = ", limit = 2)
++            if (parts.size == 2) cache[unescape(parts[0])] = unescape(parts[1])
++        }
++        worker = thread(isDaemon = true, name = "AutoTranslator") { work() }
++    }
++
++    /** Returns the stored translation, or null after queueing [key] to be translated */
++    fun translate(key: String): String? {
++        cache[key]?.let { return it }
++        // Texts on screen go to the front, ahead of a bulk download
++        if (isTranslatable(key) && known.add(key)) queue.addFirst(key)
++        return null
++    }
++
++    /** Queues many keys for offline use, returns how many were new */
++    fun queueAll(keys: Iterable<String>): Int = keys.count { key ->
++        val isNew = !cache.containsKey(key) && isTranslatable(key) && known.add(key)
++        if (isNew) queue.addLast(key)
++        isNew
++    }
++
++    fun close() {
++        closed = true
++        worker.interrupt()
++    }
++
++    private fun work() {
++        try {
++            while (!closed) {
++                val key = queue.takeFirst()
++                val answer = try {
++                    fetch(placeholder.replace(key) { "{${it.groupValues[1]}}" })
++                } catch (_: Exception) {
++                    null
++                }
++                if (answer == null) {
++                    // Offline or rate limited: wait, and don't let one bad text block the queue forever
++                    val count = (attempts[key] ?: 0) + 1
++                    attempts[key] = count
++                    if (count < 3) queue.addLast(key)
++                    Thread.sleep(retryDelayMillis)
++                    continue
++                }
++                val result = restorePlaceholders(key, answer) ?: continue
++                cache[key] = result
++                cacheFile.parentFile?.mkdirs()
++                cacheFile.appendText("${escape(key)} = ${escape(result)}\n", Charsets.UTF_8)
++            }
++        } catch (_: InterruptedException) {
++            // closed
++        }
++    }
++
++    companion object {
++        private val placeholder = Regex("""\[p(\d+)]""")
++
++        private fun escape(text: String) = text.replace("\n", "\\n")
++        private fun unescape(text: String) = text.replace("\\n", "\n")
++
++        fun isTranslatable(key: String) = key.any { it.isLetter() } && " = " !in key
++
++        /** Returns null if the translation service lost, duplicated or invented a placeholder */
++        fun restorePlaceholders(key: String, translated: String): String? {
++            val count = placeholder.findAll(key).count()
++            var result = translated
++            for (i in 0 until count) {
++                val token = "{$i}"
++                if (result.split(token).size != 2) return null
++                result = result.replace(token, "[p$i]")
++            }
++            if ('{' in result && '{' !in key) return null
++            if (result.count { it == '[' } != count || result.count { it == ']' } != count) return null
++            return result.takeIf { it.isNotBlank() }
++        }
++
++        /** "a [] b []" -> "a [p0] b [p1]" */
++        fun indexPlaceholders(keyWithEmptyBrackets: String): String {
++            val parts = keyWithEmptyBrackets.split("[]")
++            return buildString {
++                append(parts[0])
++                for (i in 1 until parts.size) append("[p").append(i - 1).append(']').append(parts[i])
++            }
++        }
++
++        /**
++         *  Splits a source string from the game files into the pieces that are looked up at runtime:
++         *  `<conditionals>` and `{subsentences}` separately, `[values]` replaced by [p0], [p1]...
++         */
++        fun lookupKeys(source: String): List<String> {
++            val result = ArrayList<String>()
++            fun split(text: String) {
++                val outside = StringBuilder()
++                var depth = 0
++                var start = 0
++                var open = ' '
++                var index = 0
++                for ((position, char) in text.withIndex()) {
++                    if (depth == 0) {
++                        if (char == '[' || char == '<' || char == '{') {
++                            open = char
++                            depth = 1
++                            start = position + 1
++                        } else outside.append(char)
++                        continue
++                    }
++                    val close = when (open) { '[' -> ']'; '<' -> '>'; else -> '}' }
++                    if (char == open) depth++
++                    else if (char == close && --depth == 0) {
++                        if (open == '[') outside.append("[p").append(index++).append(']')
++                        else split(text.substring(start, position))
++                    }
++                }
++                val key = outside.toString().trim()
++                if (isTranslatable(placeholder.replace(key, ""))) result += key
++            }
++            split(source)
++            return result
++        }
++    }
++}
+diff --git a/core/src/com/unciv/models/translations/TranslationExtensions.kt b/core/src/com/unciv/models/translations/TranslationExtensions.kt
+index 92a285a..ffb0559 100644
+--- a/core/src/com/unciv/models/translations/TranslationExtensions.kt
++++ b/core/src/com/unciv/models/translations/TranslationExtensions.kt
+@@ -267,7 +267,12 @@ private fun String.translatePlaceholders(language: String, hideIcons: Boolean, f
+     val translatedWithPlaceholders: String
+     val originalWithPlaceholders: String
+     val languageEntry = translationEntry?.get(language)
+-    if (languageEntry != null) {
++    val indexedKey = AutoTranslator.indexPlaceholders(key.toString())
++    val autoEntry = AutoTranslation.resolve(indexedKey, languageEntry)
++    if (autoEntry != null && autoEntry != languageEntry) {
++        translatedWithPlaceholders = autoEntry
++        originalWithPlaceholders = indexedKey
++    } else if (languageEntry != null) {
+         translatedWithPlaceholders = languageEntry
+         originalWithPlaceholders = translationEntry.entry
+     } else {
+@@ -400,7 +405,8 @@ private fun String.translateIndividualWord(language: String, hideIcons: Boolean,
+         return if (hideStatIcons) stats.toStringWithoutIcons() else stats.toString()
+     }
+ 
+-    val translationBeforeNumberScan = UncivGame.Current.translations.getText(this, language, TranslationCache.activeMods)
++    val fileTranslation = UncivGame.Current.translations.get(this, language, TranslationCache.activeMods)?.get(language)
++    val translationBeforeNumberScan = AutoTranslation.resolve(this, fileTranslation) ?: this
+     val translation = if (translationBeforeNumberScan.none { it.isDigit() }) translationBeforeNumberScan else {
+         val langData = TranslationCache.getLangData()
+         translationBeforeNumberScan.replace(langData.numberRegex) {
+diff --git a/core/src/com/unciv/models/translations/TranslationFileWriter.kt b/core/src/com/unciv/models/translations/TranslationFileWriter.kt
+index ae70dd7..8249b68 100644
+--- a/core/src/com/unciv/models/translations/TranslationFileWriter.kt
++++ b/core/src/com/unciv/models/translations/TranslationFileWriter.kt
+@@ -126,6 +126,20 @@ object TranslationFileWriter {
+         }
+     }
+ 
++    /** All translatable strings of the installed mods, for [AutoTranslation.downloadForOffline] */
++    fun collectModStrings(): Set<String> {
++        val result = LinkedHashSet<String>()
++        for (modFolder in RulesetCache.values.mapNotNull { it.folderLocation }) {
++            try {
++                for (strings in GenerateStringsFromJSONs(modFolder.child("jsons")).values)
++                    result += strings.filterNot { it.startsWith(specialNewLineCode) }
++            } catch (ex: Exception) {
++                Log.error("Could not read strings of mod ${modFolder.name()}", ex)
++            }
++        }
++        return result
++    }
++
+     private fun getFileHandle(modFolder: FileHandle?, fileLocation: String) =
+             if (modFolder != null) modFolder.child(fileLocation)
+             else UncivGame.Current.files.getLocalFile(fileLocation)
+diff --git a/core/src/com/unciv/ui/popups/options/LanguageTab.kt b/core/src/com/unciv/ui/popups/options/LanguageTab.kt
+index 316f4ed..390e26e 100644
+--- a/core/src/com/unciv/ui/popups/options/LanguageTab.kt
++++ b/core/src/com/unciv/ui/popups/options/LanguageTab.kt
+@@ -1,10 +1,16 @@
+ package com.unciv.ui.popups.options
+ 
++import com.unciv.models.translations.AutoTranslation
++import com.unciv.models.translations.tr
++import com.unciv.ui.components.extensions.disable
+ import com.unciv.ui.components.extensions.getAscendant
++import com.unciv.ui.components.extensions.toTextButton
+ import com.unciv.ui.components.input.onClick
+ import com.unciv.ui.components.widgets.LanguageTable.Companion.addLanguageKeyShortcuts
+ import com.unciv.ui.components.widgets.LanguageTable.Companion.addLanguageTables
+ import com.unciv.ui.components.widgets.TabbedPager
++import com.unciv.utils.Concurrency
++import com.unciv.utils.launchOnGLThread
+ 
+ internal class LanguageTab(
+     optionsPopup: OptionsPopup
+@@ -18,6 +24,23 @@ internal class LanguageTab(
+     }
+ 
+     override fun lateInitialize() {
++        addCheckbox("Auto-translate missing texts (sends them to Google)", settings.autoTranslate, newRow = false) {
++            settings.autoTranslate = it
++        }
++        row()
++        val downloadButton = "Download translations for offline play".toTextButton()
++        downloadButton.onClick {
++            if (!settings.autoTranslate) return@onClick
++            downloadButton.disable()
++            Concurrency.run("QueueTranslations") {
++                val count = AutoTranslation.downloadForOffline()
++                launchOnGLThread {
++                    downloadButton.setText("[$count] texts queued, keep the game open and online".tr())
++                }
++            }
++        }
++        add(downloadButton).row()
++
+         for (langTable in languageTables) {
+             langTable.onClick {
+                 chosenLanguage = langTable.language
